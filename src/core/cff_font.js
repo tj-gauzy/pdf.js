@@ -18,11 +18,13 @@ import { SEAC_ANALYSIS_ENABLED, type1FontGlyphMapping } from "./fonts_utils.js";
 import { warn } from "../shared/util.js";
 
 class CFFFont {
-  constructor(file, properties) {
+  constructor(file, properties, useIdentityGidMap = false) {
     this.properties = properties;
+    this.useIdentityGidMap = useIdentityGidMap;
 
     const parser = new CFFParser(file, properties, SEAC_ANALYSIS_ENABLED);
     this.cff = parser.parse();
+    this._origNumGlyphs = this.cff.charStrings.count;
     this.cff.duplicateFirstGlyph();
     const compiler = new CFFCompiler(this.cff);
     this.seacs = this.cff.seacs;
@@ -67,7 +69,15 @@ class CFFFont {
 
       charCodeToGlyphId = Object.create(null);
       let charCode;
-      if (cff.isCIDFont) {
+      if (cff.isCIDFont && this.useIdentityGidMap) {
+        // Non-standard CIDFontType2 fonts with an OpenType CFF stream in
+        // /FontFile2 and explicit /CIDToGIDMap /Identity address glyphs
+        // directly by their original GID (before glyph 0 duplication).
+        for (glyphId = 0; glyphId < this._origNumGlyphs; glyphId++) {
+          charCode = cMap.charCodeOf(glyphId);
+          charCodeToGlyphId[charCode] = glyphId;
+        }
+      } else if (cff.isCIDFont) {
         // If the font is actually a CID font then we should use the charset
         // to map CIDs to GIDs.
         for (glyphId = 0; glyphId < charsets.length; glyphId++) {

@@ -3427,6 +3427,8 @@ class PartialEvaluator {
         const cidToGidMap = dict.get("CIDToGIDMap");
         if (cidToGidMap instanceof BaseStream) {
           cidToGidBytes = cidToGidMap.getBytes();
+        } else if (isName(cidToGidMap, "Identity")) {
+          properties.isIdentityCidToGidMap = true;
         }
       } catch (ex) {
         if (!this.options.ignoreErrors) {
@@ -4272,8 +4274,13 @@ class PartialEvaluator {
     }
 
     let fontFile, subtype, length1, length2, length3;
+    let isFontFile2 = false;
     try {
       fontFile = descriptor.get("FontFile", "FontFile2", "FontFile3");
+      isFontFile2 =
+        !!fontFile &&
+        !descriptor.has("FontFile") &&
+        descriptor.has("FontFile2");
     } catch (ex) {
       if (!this.options.ignoreErrors) {
         throw ex;
@@ -4333,6 +4340,7 @@ class PartialEvaluator {
       name: fontName.name,
       subtype,
       file: fontFile,
+      isFontFile2,
       length1,
       length2,
       length3,

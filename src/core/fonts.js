@@ -2609,7 +2609,16 @@ class Font {
       ) {
         // No major tables: throwing everything at `CFFFont`.
         cffFile = new Stream(tables["CFF "].data);
-        cff = new CFFFont(cffFile, properties);
+        const useIdentityGidMap =
+          header.version === "OTTO" &&
+          properties.composite &&
+          properties.type === "CIDFontType2" &&
+          properties.isFontFile2 &&
+          properties.isIdentityCidToGidMap &&
+          properties.cMap instanceof IdentityCMap &&
+          properties.cidSystemInfo?.registry === "Adobe" &&
+          properties.cidSystemInfo?.ordering === "Identity";
+        cff = new CFFFont(cffFile, properties, useIdentityGidMap);
 
         adjustWidths(properties);
 
