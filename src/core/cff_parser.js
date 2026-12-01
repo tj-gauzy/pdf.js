@@ -698,6 +698,7 @@ class CFFParser {
   }) {
     const seacs = [];
     const widths = [];
+    let warnedFilledHstem = false;
     const count = charStrings.count;
     for (let i = 0; i < count; i++) {
       const charstring = charStrings.get(i);
@@ -731,6 +732,22 @@ class CFFParser {
         }
       } else if (localSubrIndex) {
         localSubrToUse = localSubrIndex;
+      }
+      if (valid && charstring?.length > 0 && charstring[0] === 1) {
+        let allHstem = true;
+        for (let k = 1, kk = charstring.length; k < kk; k++) {
+          if (charstring[k] !== 1) {
+            allHstem = false;
+            break;
+          }
+        }
+        if (allHstem) {
+          if (!warnedFilledHstem) {
+            warnedFilledHstem = true;
+            warn("Replacing invalid hstem-filled charstring with endchar.");
+          }
+          valid = false;
+        }
       }
       if (valid) {
         valid = this.parseCharString(
