@@ -20,11 +20,14 @@ import {
   apiPageModeToSidebarView,
   AutoPrintRegExp,
   CursorTool,
+  DEFAULT_SCALE_DELTA,
   DEFAULT_SCALE_VALUE,
   getActiveOrFocusedElement,
   isValidRotation,
   isValidScrollMode,
   isValidSpreadMode,
+  MAX_SCALE,
+  MIN_SCALE,
   normalizeWheelEventDirection,
   parseQueryString,
   ProgressBar,
@@ -82,7 +85,8 @@ const _window = window;
 let AppOptions = AppOptionsOrigin;
 
 const FORCE_PAGES_LOADED_TIMEOUT = 10000; // ms
-const WHEEL_ZOOM_DISABLED_TIMEOUT = 1000; // ms
+const WHEEL_ZOOM_DISABLED_TIMEOUT = 400; // ms
+const WHEEL_ZOOM_SESSION_MS = 180; // ms
 
 const ViewOnLoad = {
   UNKNOWN: -1,
@@ -239,6 +243,7 @@ let PDFViewerApplication = {
   _title: document.title,
   _printAnnotationStoragePromise: null,
   _touchInfo: null,
+  _wheelZoomSession: null,
   _isCtrlKeyDown: false,
   _nimbusDataPromise: null,
 
@@ -824,7 +829,7 @@ let PDFViewerApplication = {
     return this._initializedCapability.promise;
   },
 
-  zoomIn(steps, scaleFactor) {
+  zoomIn(steps, scaleFactor, zoomOrigin = null) {
     if (this.pdfViewer.isInPresentationMode) {
       return;
     }
@@ -832,10 +837,11 @@ let PDFViewerApplication = {
       drawingDelay: AppOptions.get("defaultZoomDelay"),
       steps,
       scaleFactor,
+      zoomOrigin,
     });
   },
 
-  zoomOut(steps, scaleFactor) {
+  zoomOut(steps, scaleFactor, zoomOrigin = null) {
     if (this.pdfViewer.isInPresentationMode) {
       return;
     }
@@ -843,6 +849,7 @@ let PDFViewerApplication = {
       drawingDelay: AppOptions.get("defaultZoomDelay"),
       steps,
       scaleFactor,
+      zoomOrigin,
     });
   },
 
@@ -1034,6 +1041,7 @@ let PDFViewerApplication = {
     this._contentLength = null;
     this._saveInProgress = false;
     this._hasAnnotationEditors = false;
+    this._cancelGestureZoom();
 
     promises.push(
       this.pdfScriptingManager.destroyPromise,
@@ -2073,8 +2081,24 @@ let PDFViewerApplication = {
       });
     };
 
+    _boundEvents.windowBlur = () => {
+      this._isCtrlKeyDown = false;
+      this._cancelGestureZoom();
+    };
+    _boundEvents.windowCtrlKeyDown = event => {
+      if (event.key === "Control") {
+        this._isCtrlKeyDown = true;
+      }
+    };
+    _boundEvents.windowCtrlKeyUp = event => {
+      if (event.key === "Control" || !event.ctrlKey) {
+        this._isCtrlKeyDown = false;
+      }
+    };
+
+    document.addEventListener("visibilitychange", webViewerVisibilityChange);
+
     window = this.appConfig.eventDelegate || window;
-    window.addEventListener("visibilitychange", webViewerVisibilityChange);
     window.addEventListener("wheel", webViewerWheel, { passive: false });
     window.addEventListener("touchstart", webViewerTouchStart, {
       passive: false,
@@ -2085,11 +2109,17 @@ let PDFViewerApplication = {
     window.addEventListener("touchend", webViewerTouchEnd, {
       passive: false,
     });
+    window.addEventListener("touchcancel", webViewerTouchEnd, {
+      passive: false,
+    });
     window.addEventListener("click", webViewerClick);
     window.addEventListener("keydown", webViewerKeyDown);
     window.addEventListener("keyup", webViewerKeyUp);
 
     window = _window;
+    window.addEventListener("blur", _boundEvents.windowBlur);
+    window.addEventListener("keydown", _boundEvents.windowCtrlKeyDown, true);
+    window.addEventListener("keyup", _boundEvents.windowCtrlKeyUp, true);
     window.addEventListener("resize", _boundEvents.windowResize);
     window.addEventListener("hashchange", _boundEvents.windowHashChange);
     window.addEventListener("beforeprint", _boundEvents.windowBeforePrint);
@@ -2168,7 +2198,7 @@ let PDFViewerApplication = {
 
     let window = this.appConfig.eventDelegate || _window;
 
-    window.removeEventListener("visibilitychange", webViewerVisibilityChange);
+    document.removeEventListener("visibilitychange", webViewerVisibilityChange);
     window.removeEventListener("wheel", webViewerWheel, { passive: false });
     window.removeEventListener("touchstart", webViewerTouchStart, {
       passive: false,
@@ -2179,11 +2209,17 @@ let PDFViewerApplication = {
     window.removeEventListener("touchend", webViewerTouchEnd, {
       passive: false,
     });
+    window.removeEventListener("touchcancel", webViewerTouchEnd, {
+      passive: false,
+    });
     window.removeEventListener("click", webViewerClick);
     window.removeEventListener("keydown", webViewerKeyDown);
     window.removeEventListener("keyup", webViewerKeyUp);
 
     window = _window;
+    window.removeEventListener("blur", _boundEvents.windowBlur);
+    window.removeEventListener("keydown", _boundEvents.windowCtrlKeyDown, true);
+    window.removeEventListener("keyup", _boundEvents.windowCtrlKeyUp, true);
     window.removeEventListener("resize", _boundEvents.windowResize);
     window.removeEventListener("hashchange", _boundEvents.windowHashChange);
     window.removeEventListener("beforeprint", _boundEvents.windowBeforePrint);
@@ -2194,12 +2230,40 @@ let PDFViewerApplication = {
     );
 
     _boundEvents.removeWindowResolutionChange?.();
+    _boundEvents.windowBlur = null;
+    _boundEvents.windowCtrlKeyDown = null;
+    _boundEvents.windowCtrlKeyUp = null;
     _boundEvents.windowResize = null;
     _boundEvents.windowHashChange = null;
     _boundEvents.windowBeforePrint = null;
     _boundEvents.windowAfterPrint = null;
     _boundEvents.windowUpdateFromSandbox = null;
     _boundEvents.selectStart = null;
+    this._isCtrlKeyDown = false;
+    this._cancelGestureZoom();
+  },
+
+  _cancelGestureZoom() {
+    if (this._wheelZoomSession) {
+      if (this._wheelZoomSession.rafId) {
+        _window.cancelAnimationFrame(this._wheelZoomSession.rafId);
+      }
+      if (this._wheelZoomSession.timer) {
+        clearTimeout(this._wheelZoomSession.timer);
+      }
+      this._wheelZoomSession = null;
+    }
+    this._wheelUnusedTicks = 0;
+    this._wheelUnusedFactor = 1;
+
+    if (this._touchInfo) {
+      if (this._touchInfo.rafId) {
+        _window.cancelAnimationFrame(this._touchInfo.rafId);
+      }
+      this._touchInfo = null;
+    }
+    this._touchUnusedTicks = 0;
+    this._touchUnusedFactor = 1;
   },
 
   _accumulateTicks(ticks, prop) {
@@ -2222,22 +2286,15 @@ let PDFViewerApplication = {
       this[prop] = 1;
     }
 
+    const combinedFactor = factor * this[prop];
     const newFactor =
-      Math.floor(previousScale * factor * this[prop] * 100) /
+      Math.floor(previousScale * combinedFactor * 100) /
       (100 * previousScale);
-    this[prop] = factor / newFactor;
-
-    return newFactor;
-  },
-
-  _centerAtPos(previousScale, x, y) {
-    const { pdfViewer } = this;
-    const scaleDiff = pdfViewer.currentScale / previousScale - 1;
-    if (scaleDiff !== 0) {
-      const [top, left] = pdfViewer.containerTopLeft;
-      pdfViewer.container.scrollLeft += (x - left) * scaleDiff;
-      pdfViewer.container.scrollTop += (y - top) * scaleDiff;
+    if (newFactor > 0) {
+      this[prop] = combinedFactor / newFactor;
+      return newFactor;
     }
+    return 1;
   },
 
   /**
@@ -2701,273 +2758,370 @@ function setZoomDisabledTimeout() {
 }
 
 function webViewerWheel(evt) {
+  const app = PDFViewerApplication;
   const {
     pdfViewer,
     supportedMouseWheelZoomModifierKeys,
     supportsPinchToZoom,
-  } = PDFViewerApplication;
+  } = app;
 
   if (pdfViewer.isInPresentationMode) {
     return;
   }
 
-  // Pinch-to-zoom on a trackpad maps to a wheel event with ctrlKey set to true
-  // https://developer.mozilla.org/en-US/docs/Web/API/WheelEvent#browser_compatibility
-  // Hence if ctrlKey is true but ctrl key hasn't been pressed then we can
-  // infer that we have a pinch-to-zoom.
-  // But the ctrlKey could have been pressed outside of the browser window,
-  // hence we try to do some magic to guess if the scaleFactor is likely coming
-  // from a pinch-to-zoom or not.
-
   // It is important that we query deltaMode before delta{X,Y}, so that
   // Firefox doesn't switch to DOM_DELTA_PIXEL mode for compat with other
   // browsers, see https://bugzilla.mozilla.org/show_bug.cgi?id=1392460.
   const deltaMode = evt.deltaMode;
+  const scaleFactor = Math.exp(-evt.deltaY / 100);
 
-  // The following formula is a bit strange but it comes from:
-  // https://searchfox.org/mozilla-central/rev/d62c4c4d5547064487006a1506287da394b64724/widget/InputData.cpp#618-626
-  let scaleFactor = Math.exp(-evt.deltaY / 100);
-
-  const isBuiltInMac =
-    typeof PDFJSDev !== "undefined" &&
-    PDFJSDev.test("MOZCENTRAL") &&
-    FeatureTest.platform.isMac;
+  const hasDiscreteWheelDelta =
+    deltaMode !== WheelEvent.DOM_DELTA_PIXEL ||
+    (evt.deltaX === 0 &&
+      Number.isFinite(evt.wheelDeltaY) &&
+      evt.wheelDeltaY !== 0 &&
+      evt.wheelDeltaY % 120 === 0 &&
+      (Math.abs(evt.deltaY) >= 40 ||
+        (!Number.isInteger(evt.deltaY) && Math.abs(evt.deltaY) >= 30)));
   const isPinchToZoom =
     evt.ctrlKey &&
-    !PDFViewerApplication._isCtrlKeyDown &&
+    !evt.metaKey &&
+    !app._isCtrlKeyDown &&
     deltaMode === WheelEvent.DOM_DELTA_PIXEL &&
     evt.deltaX === 0 &&
-    (Math.abs(scaleFactor - 1) < 0.05 || isBuiltInMac) &&
-    evt.deltaZ === 0;
+    evt.deltaZ === 0 &&
+    !hasDiscreteWheelDelta;
 
   if (
     isPinchToZoom ||
     (evt.ctrlKey && supportedMouseWheelZoomModifierKeys.ctrlKey) ||
     (evt.metaKey && supportedMouseWheelZoomModifierKeys.metaKey)
   ) {
-    // Only zoom the pages, not the entire viewer.
+    // Only zoom the pages, not the entire viewer (including sidebar/toolbar).
     evt.preventDefault();
     // NOTE: this check must be placed *after* preventDefault.
     if (
-      zoomDisabledTimeout ||
+      (!isPinchToZoom && zoomDisabledTimeout) ||
       document.visibilityState === "hidden" ||
-      PDFViewerApplication.overlayManager.active
+      app.overlayManager.active ||
+      !pdfViewer.pdfDocument ||
+      !pdfViewer.containsElement(evt.target)
     ) {
       return;
     }
 
-    const previousScale = pdfViewer.currentScale;
+    let session = app._wheelZoomSession;
+    const anchorDisconnected =
+      session?.anchor &&
+      !pdfViewer.getPageView(session.anchor.pageNumber - 1)?.div?.isConnected;
+    const pointerMoved =
+      session &&
+      !session.rafId &&
+      Math.hypot(
+        evt.clientX - session.startClientX,
+        evt.clientY - session.startClientY
+      ) > 3;
+
+    if (!session) {
+      session = app._wheelZoomSession = {
+        anchor: pdfViewer.captureZoomAnchor(evt.clientX, evt.clientY),
+        startClientX: evt.clientX,
+        startClientY: evt.clientY,
+        clientX: evt.clientX,
+        clientY: evt.clientY,
+        rawScale: pdfViewer.currentScale,
+        targetScale: pdfViewer.currentScale,
+        rafId: null,
+        timer: null,
+      };
+    } else {
+      if (!session.anchor || anchorDisconnected || pointerMoved) {
+        session.anchor = pdfViewer.captureZoomAnchor(evt.clientX, evt.clientY);
+        session.startClientX = evt.clientX;
+        session.startClientY = evt.clientY;
+      }
+      session.clientX = evt.clientX;
+      session.clientY = evt.clientY;
+    }
+
+    const resetSessionTimer = () => {
+      clearTimeout(session.timer);
+      session.timer = setTimeout(() => {
+        if (app._wheelZoomSession !== session) {
+          return;
+        }
+        if (session.rafId) {
+          resetSessionTimer();
+          return;
+        }
+        app._wheelZoomSession = null;
+        app._wheelUnusedTicks = 0;
+        app._wheelUnusedFactor = 1;
+      }, WHEEL_ZOOM_SESSION_MS);
+    };
+    resetSessionTimer();
+
+    const minScale = Math.min(MIN_SCALE, pdfViewer.currentScale);
+    const maxScale = Math.max(MAX_SCALE, pdfViewer.currentScale);
+
     if (isPinchToZoom && supportsPinchToZoom) {
-      scaleFactor = PDFViewerApplication._accumulateFactor(
-        previousScale,
-        scaleFactor,
-        "_wheelUnusedFactor"
-      );
-      if (scaleFactor < 1) {
-        PDFViewerApplication.zoomOut(null, scaleFactor);
-      } else if (scaleFactor > 1) {
-        PDFViewerApplication.zoomIn(null, scaleFactor);
-      } else {
+      if (scaleFactor === 1) {
         return;
       }
+      session.rawScale = Math.min(
+        maxScale,
+        Math.max(minScale, session.rawScale * scaleFactor)
+      );
+      session.targetScale = Math.round(session.rawScale * 100) / 100;
     } else {
       const delta = normalizeWheelEventDirection(evt);
-
       let ticks = 0;
       if (
         deltaMode === WheelEvent.DOM_DELTA_LINE ||
         deltaMode === WheelEvent.DOM_DELTA_PAGE
       ) {
-        // For line-based devices, use one tick per event, because different
-        // OSs have different defaults for the number lines. But we generally
-        // want one "clicky" roll of the wheel (which produces one event) to
-        // adjust the zoom by one step.
         if (Math.abs(delta) >= 1) {
           ticks = Math.sign(delta);
         } else {
-          // If we're getting fractional lines (I can't think of a scenario
-          // this might actually happen), be safe and use the accumulator.
-          ticks = PDFViewerApplication._accumulateTicks(
-            delta,
-            "_wheelUnusedTicks"
-          );
+          ticks = app._accumulateTicks(delta, "_wheelUnusedTicks");
         }
       } else {
-        // pixel-based devices
         const PIXELS_PER_LINE_SCALE = 30;
-        ticks = PDFViewerApplication._accumulateTicks(
+        ticks = app._accumulateTicks(
           delta / PIXELS_PER_LINE_SCALE,
           "_wheelUnusedTicks"
         );
       }
 
-      if (ticks < 0) {
-        PDFViewerApplication.zoomOut(-ticks);
-      } else if (ticks > 0) {
-        PDFViewerApplication.zoomIn(ticks);
-      } else {
+      if (!ticks) {
         return;
       }
+      let newScale = session.targetScale;
+      if (ticks > 0) {
+        let count = ticks;
+        do {
+          newScale =
+            Math.ceil((newScale * DEFAULT_SCALE_DELTA).toFixed(2) * 10) / 10;
+        } while (--count > 0 && newScale < maxScale);
+        newScale = Math.min(maxScale, newScale);
+      } else {
+        let count = -ticks;
+        do {
+          newScale =
+            Math.floor((newScale / DEFAULT_SCALE_DELTA).toFixed(2) * 10) / 10;
+        } while (--count > 0 && newScale > minScale);
+        newScale = Math.max(minScale, newScale);
+      }
+      session.rawScale = session.targetScale = newScale;
     }
 
-    // After scaling the page via zoomIn/zoomOut, the position of the upper-
-    // left corner is restored. When the mouse wheel is used, the position
-    // under the cursor should be restored instead.
-    // Incase the app container is not from left-top of the window,
-    // we need to adjust the scale center position by the container position.
-    const containerPos = PDFViewerApplication.appConfig.appContainer?.getBoundingClientRect() || { left: 0, top: 0};
-    const clientX = evt.clientX - containerPos.left;
-    const clientY = evt.clientY - containerPos.top;
-
-    PDFViewerApplication._centerAtPos(previousScale, clientX, clientY);
+    if (!session.rafId) {
+      session.rafId = _window.requestAnimationFrame(() => {
+        session.rafId = null;
+        if (
+          app._wheelZoomSession !== session ||
+          !app.pdfDocument ||
+          app.pdfViewer.isInPresentationMode
+        ) {
+          return;
+        }
+        const zoomOrigin = session.anchor
+          ? {
+              ...session.anchor,
+              clientX: session.clientX,
+              clientY: session.clientY,
+            }
+          : null;
+        app.pdfViewer.setScale(session.targetScale, {
+          noScroll: false,
+          drawingDelay: AppOptions.get("defaultZoomDelay"),
+          zoomOrigin,
+        });
+      });
+    }
   } else {
     setZoomDisabledTimeout();
   }
 }
 
 function webViewerTouchStart(evt) {
-  if (
-    PDFViewerApplication.pdfViewer.isInPresentationMode ||
-    evt.touches.length < 2
-  ) {
+  const app = PDFViewerApplication;
+  const { pdfViewer } = app;
+  if (pdfViewer.isInPresentationMode || evt.touches.length < 2) {
     return;
   }
-  evt.preventDefault();
+  if (evt.cancelable) {
+    evt.preventDefault();
+  }
 
-  if (evt.touches.length !== 2 || PDFViewerApplication.overlayManager.active) {
-    PDFViewerApplication._touchInfo = null;
+  if (
+    evt.touches.length !== 2 ||
+    app.overlayManager.active ||
+    !pdfViewer.pdfDocument ||
+    !pdfViewer.containsElement(evt.touches[0].target) ||
+    !pdfViewer.containsElement(evt.touches[1].target)
+  ) {
+    if (app._touchInfo?.rafId) {
+      _window.cancelAnimationFrame(app._touchInfo.rafId);
+    }
+    app._touchInfo = null;
     return;
+  }
+
+  const selectionController = app.reader?.render?.selectionController;
+  if (
+    selectionController?.gesture?.pointerType === "touch" &&
+    !selectionController.gesture.changed
+  ) {
+    selectionController.cancelGesture();
   }
 
   let [touch0, touch1] = evt.touches;
   if (touch0.identifier > touch1.identifier) {
     [touch0, touch1] = [touch1, touch0];
   }
-  PDFViewerApplication._touchInfo = {
-    touch0X: touch0.pageX,
-    touch0Y: touch0.pageY,
-    touch1X: touch1.pageX,
-    touch1Y: touch1.pageY,
+  const midX = (touch0.clientX + touch1.clientX) / 2;
+  const midY = (touch0.clientY + touch1.clientY) / 2;
+  const startDistance =
+    Math.hypot(
+      touch0.clientX - touch1.clientX,
+      touch0.clientY - touch1.clientY
+    ) || 1;
+  if (app._touchInfo?.rafId) {
+    _window.cancelAnimationFrame(app._touchInfo.rafId);
+  }
+  app._touchInfo = {
+    id0: touch0.identifier,
+    id1: touch1.identifier,
+    startDistance,
+    startScale: pdfViewer.currentScale,
+    targetScale: pdfViewer.currentScale,
+    midX,
+    midY,
+    anchor: pdfViewer.captureZoomAnchor(midX, midY),
+    rafId: null,
   };
 }
 
 function webViewerTouchMove(evt) {
-  if (!PDFViewerApplication._touchInfo || evt.touches.length !== 2) {
+  const app = PDFViewerApplication;
+  const touchInfo = app._touchInfo;
+  if (!touchInfo || evt.touches.length !== 2) {
     return;
   }
+  if (evt.cancelable) {
+    evt.preventDefault();
+  }
 
-  const { pdfViewer, _touchInfo, supportsPinchToZoom } = PDFViewerApplication;
+  const { pdfViewer, supportsPinchToZoom } = app;
   let [touch0, touch1] = evt.touches;
   if (touch0.identifier > touch1.identifier) {
     [touch0, touch1] = [touch1, touch0];
   }
-  const { pageX: page0X, pageY: page0Y } = touch0;
-  const { pageX: page1X, pageY: page1Y } = touch1;
-  const {
-    touch0X: pTouch0X,
-    touch0Y: pTouch0Y,
-    touch1X: pTouch1X,
-    touch1Y: pTouch1Y,
-  } = _touchInfo;
+  const midX = (touch0.clientX + touch1.clientX) / 2;
+  const midY = (touch0.clientY + touch1.clientY) / 2;
+  const distance =
+    Math.hypot(
+      touch0.clientX - touch1.clientX,
+      touch0.clientY - touch1.clientY
+    ) || 1;
 
+  const anchorDisconnected =
+    touchInfo.anchor &&
+    !pdfViewer.getPageView(touchInfo.anchor.pageNumber - 1)?.div?.isConnected;
   if (
-    Math.abs(pTouch0X - page0X) <= 1 &&
-    Math.abs(pTouch0Y - page0Y) <= 1 &&
-    Math.abs(pTouch1X - page1X) <= 1 &&
-    Math.abs(pTouch1Y - page1Y) <= 1
+    touch0.identifier !== touchInfo.id0 ||
+    touch1.identifier !== touchInfo.id1 ||
+    !touchInfo.anchor ||
+    anchorDisconnected
   ) {
-    // Touches are really too close and it's hard do some basic
-    // geometry in order to guess something.
-    return;
+    touchInfo.id0 = touch0.identifier;
+    touchInfo.id1 = touch1.identifier;
+    touchInfo.startDistance = distance;
+    touchInfo.startScale = pdfViewer.currentScale;
+    touchInfo.anchor = pdfViewer.captureZoomAnchor(midX, midY);
   }
 
-  _touchInfo.touch0X = page0X;
-  _touchInfo.touch0Y = page0Y;
-  _touchInfo.touch1X = page1X;
-  _touchInfo.touch1Y = page1Y;
-
-  if (pTouch0X === page0X && pTouch0Y === page0Y) {
-    // First touch is fixed, if the vectors are collinear then we've a pinch.
-    const v1X = pTouch1X - page0X;
-    const v1Y = pTouch1Y - page0Y;
-    const v2X = page1X - page0X;
-    const v2Y = page1Y - page0Y;
-    const det = v1X * v2Y - v1Y * v2X;
-    // 0.02 is approximatively sin(0.15deg).
-    if (Math.abs(det) > 0.02 * Math.hypot(v1X, v1Y) * Math.hypot(v2X, v2Y)) {
-      return;
-    }
-  } else if (pTouch1X === page1X && pTouch1Y === page1Y) {
-    // Second touch is fixed, if the vectors are collinear then we've a pinch.
-    const v1X = pTouch0X - page1X;
-    const v1Y = pTouch0Y - page1Y;
-    const v2X = page0X - page1X;
-    const v2Y = page0Y - page1Y;
-    const det = v1X * v2Y - v1Y * v2X;
-    if (Math.abs(det) > 0.02 * Math.hypot(v1X, v1Y) * Math.hypot(v2X, v2Y)) {
-      return;
-    }
-  } else {
-    const diff0X = page0X - pTouch0X;
-    const diff1X = page1X - pTouch1X;
-    const diff0Y = page0Y - pTouch0Y;
-    const diff1Y = page1Y - pTouch1Y;
-    const dotProduct = diff0X * diff1X + diff0Y * diff1Y;
-    if (dotProduct >= 0) {
-      // The two touches go in almost the same direction.
-      return;
-    }
-  }
-
-  evt.preventDefault();
-
-  const distance = Math.hypot(page0X - page1X, page0Y - page1Y) || 1;
-  const pDistance = Math.hypot(pTouch0X - pTouch1X, pTouch0Y - pTouch1Y) || 1;
-  const previousScale = pdfViewer.currentScale;
+  const minScale = Math.min(MIN_SCALE, touchInfo.startScale);
+  const maxScale = Math.max(MAX_SCALE, touchInfo.startScale);
   if (supportsPinchToZoom) {
-    const newScaleFactor = PDFViewerApplication._accumulateFactor(
-      previousScale,
-      distance / pDistance,
-      "_touchUnusedFactor"
+    const rawScale = Math.min(
+      maxScale,
+      Math.max(
+        minScale,
+        touchInfo.startScale * (distance / touchInfo.startDistance)
+      )
     );
-    if (newScaleFactor < 1) {
-      PDFViewerApplication.zoomOut(null, newScaleFactor);
-    } else if (newScaleFactor > 1) {
-      PDFViewerApplication.zoomIn(null, newScaleFactor);
-    } else {
-      return;
-    }
+    touchInfo.targetScale = Math.round(rawScale * 100) / 100;
   } else {
     const PIXELS_PER_LINE_SCALE = 30;
-    const ticks = PDFViewerApplication._accumulateTicks(
-      (distance - pDistance) / PIXELS_PER_LINE_SCALE,
-      "_touchUnusedTicks"
+    const steps = Math.trunc(
+      (distance - touchInfo.startDistance) / PIXELS_PER_LINE_SCALE
     );
-    if (ticks < 0) {
-      PDFViewerApplication.zoomOut(-ticks);
-    } else if (ticks > 0) {
-      PDFViewerApplication.zoomIn(ticks);
-    } else {
-      return;
+    let newScale = touchInfo.startScale;
+    if (steps > 0) {
+      for (let i = 0; i < steps && newScale < maxScale; i++) {
+        newScale =
+          Math.ceil((newScale * DEFAULT_SCALE_DELTA).toFixed(2) * 10) / 10;
+      }
+      newScale = Math.min(maxScale, newScale);
+    } else if (steps < 0) {
+      for (let i = 0; i < -steps && newScale > minScale; i++) {
+        newScale =
+          Math.floor((newScale / DEFAULT_SCALE_DELTA).toFixed(2) * 10) / 10;
+      }
+      newScale = Math.max(minScale, newScale);
     }
+    touchInfo.targetScale = newScale;
   }
+  touchInfo.midX = midX;
+  touchInfo.midY = midY;
 
-  PDFViewerApplication._centerAtPos(
-    previousScale,
-    (page0X + page1X) / 2,
-    (page0Y + page1Y) / 2
-  );
+  if (!touchInfo.rafId) {
+    touchInfo.rafId = _window.requestAnimationFrame(() => {
+      touchInfo.rafId = null;
+      if (
+        app._touchInfo !== touchInfo ||
+        !app.pdfDocument ||
+        app.pdfViewer.isInPresentationMode
+      ) {
+        return;
+      }
+      const zoomOrigin = touchInfo.anchor
+        ? {
+            ...touchInfo.anchor,
+            clientX: touchInfo.midX,
+            clientY: touchInfo.midY,
+            panOnSameScale: true,
+          }
+        : null;
+      app.pdfViewer.setScale(touchInfo.targetScale, {
+        noScroll: false,
+        drawingDelay: AppOptions.get("defaultZoomDelay"),
+        zoomOrigin,
+      });
+    });
+  }
 }
 
 function webViewerTouchEnd(evt) {
-  if (!PDFViewerApplication._touchInfo) {
+  const app = PDFViewerApplication;
+  if (!app._touchInfo) {
+    return;
+  }
+  if (evt.touches.length === 2 && evt.type !== "touchcancel") {
     return;
   }
 
-  evt.preventDefault();
-  PDFViewerApplication._touchInfo = null;
-  PDFViewerApplication._touchUnusedTicks = 0;
-  PDFViewerApplication._touchUnusedFactor = 1;
+  if (evt.cancelable) {
+    evt.preventDefault();
+  }
+  if (app._touchInfo.rafId) {
+    _window.cancelAnimationFrame(app._touchInfo.rafId);
+  }
+  app._touchInfo = null;
+  app._touchUnusedTicks = 0;
+  app._touchUnusedFactor = 1;
 }
 
 function webViewerClick(evt) {
@@ -2986,13 +3140,13 @@ function webViewerClick(evt) {
 
 function webViewerKeyUp(evt) {
   // evt.ctrlKey is false hence we use evt.key.
-  if (evt.key === "Control") {
+  if (evt.key === "Control" || !evt.ctrlKey) {
     PDFViewerApplication._isCtrlKeyDown = false;
   }
 }
 
 function webViewerKeyDown(evt) {
-  PDFViewerApplication._isCtrlKeyDown = evt.key === "Control";
+  PDFViewerApplication._isCtrlKeyDown = evt.key === "Control" || evt.ctrlKey;
 
   if (PDFViewerApplication.overlayManager.active) {
     return;

@@ -2455,32 +2455,31 @@ gulp.task(
   )
 );
 
-gulp.task("update-reader", () => {
-  console.log();
-  console.log("### Updating pdfjs lib files");
+gulp.task(
+  "update-reader",
+  gulp.series("lib", () => {
+    console.log();
+    console.log("### Updating pdfjs lib files");
 
-  const defines = builder.merge(DEFINES, { GENERIC: true });
+    const defines = builder.merge(DEFINES, { GENERIC: true });
 
-  return merge([
-    buildLib(
-      builder.merge(DEFINES, { GENERIC: true, LIB: true }),
-      "build/lib/"
-    ),
-    preprocessCSS("web/viewer.css", defines)
-      .pipe(
-        postcss([
-          postcssDirPseudoClass(),
-          discardCommentsCSS(),
-          postcssNesting(),
-          autoprefixer(AUTOPREFIXER_CONFIG),
-        ])
-      )
-      .pipe(gulp.dest(DIST_DIR + "web")),
-    gulp
-      .src(LIB_DIR + "**/*", { base: LIB_DIR })
-      .pipe(gulp.dest(DIST_DIR + "lib/")),
-  ]);
-});
+    return merge([
+      preprocessCSS("web/viewer.css", defines)
+        .pipe(
+          postcss([
+            postcssDirPseudoClass(),
+            discardCommentsCSS(),
+            postcssNesting(),
+            autoprefixer(AUTOPREFIXER_CONFIG),
+          ])
+        )
+        .pipe(gulp.dest(DIST_DIR + "web")),
+      gulp
+        .src(LIB_DIR + "**/*", { base: LIB_DIR })
+        .pipe(gulp.dest(DIST_DIR + "lib/")),
+    ]);
+  })
+);
 
 gulp.task(
   "mozcentralbaseline",

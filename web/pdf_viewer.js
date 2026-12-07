@@ -1251,19 +1251,102 @@ class PDFViewer {
     );
   }
 
+  captureZoomAnchor(clientX, clientY) {
+    if (!this.pdfDocument || !this.pagesCount) {
+      return null;
+    }
+    let candidates = this._getVisiblePages().views;
+    if (!candidates.length) {
+      const fallback = this._pages[this._currentPageNumber - 1];
+      if (!fallback) {
+        return null;
+      }
+      candidates = [{ view: fallback }];
+    }
+
+    let bestView = null,
+      bestRect = null,
+      bestDistSq = Infinity;
+    for (const { view } of candidates) {
+      const div = view?.div;
+      if (!div?.isConnected || !div.clientWidth || !div.clientHeight) {
+        continue;
+      }
+      const rect = div.getBoundingClientRect();
+      const dx =
+        clientX < rect.left
+          ? rect.left - clientX
+          : clientX > rect.right
+          ? clientX - rect.right
+          : 0;
+      const dy =
+        clientY < rect.top
+          ? rect.top - clientY
+          : clientY > rect.bottom
+          ? clientY - rect.bottom
+          : 0;
+      const distSq = dx * dx + dy * dy;
+      if (distSq < bestDistSq) {
+        bestDistSq = distSq;
+        bestView = view;
+        bestRect = rect;
+        if (distSq === 0) {
+          break;
+        }
+      }
+    }
+    if (!bestView || !bestRect) {
+      return null;
+    }
+    const div = bestView.div;
+    return {
+      pageNumber: bestView.id,
+      rx: (clientX - (bestRect.left + div.clientLeft)) / div.clientWidth,
+      ry: (clientY - (bestRect.top + div.clientTop)) / div.clientHeight,
+    };
+  }
+
+  #applyZoomOrigin(zoomOrigin) {
+    const pageView = this._pages[(zoomOrigin?.pageNumber || 0) - 1];
+    const div = pageView?.div;
+    const container = this.container;
+    if (
+      !container ||
+      !div?.isConnected ||
+      !div.clientWidth ||
+      !div.clientHeight
+    ) {
+      return false;
+    }
+    const rect = div.getBoundingClientRect();
+    const pointX = rect.left + div.clientLeft + zoomOrigin.rx * div.clientWidth;
+    const pointY = rect.top + div.clientTop + zoomOrigin.ry * div.clientHeight;
+    const prevLeft = container.scrollLeft;
+    const prevTop = container.scrollTop;
+    container.scrollLeft = prevLeft + (pointX - zoomOrigin.clientX);
+    container.scrollTop = prevTop + (pointY - zoomOrigin.clientY);
+    return (
+      container.scrollLeft !== prevLeft || container.scrollTop !== prevTop
+    );
+  }
+
   #setScaleUpdatePages(
     newScale,
     newValue,
-    { noScroll = false, preset = false, drawingDelay = -1 }
+    { noScroll = false, preset = false, drawingDelay = -1, zoomOrigin = null }
   ) {
     this._currentScaleValue = newValue.toString();
 
     if (this.#isSameScale(newScale)) {
+      if (zoomOrigin?.panOnSameScale && this.#applyZoomOrigin(zoomOrigin)) {
+        this.update();
+      }
       if (preset) {
         this.eventBus.dispatch("scalechanging", {
           source: this,
           scale: newScale,
           presetValue: newValue,
+          drawingDelay: 0,
         });
       }
       return;
@@ -1289,7 +1372,9 @@ class PDFViewer {
 
     this._currentScale = newScale;
 
-    if (!noScroll) {
+    if (zoomOrigin) {
+      this.#applyZoomOrigin(zoomOrigin);
+    } else if (!noScroll) {
       let page = this._currentPageNumber,
         dest;
       if (
@@ -1300,8 +1385,8 @@ class PDFViewer {
         dest = [
           null,
           { name: "XYZ" },
-          this._location.left,
-          this._location.top,
+          this._location.rawLeft ?? this._location.left,
+          this._location.rawTop ?? this._location.top,
           null,
         ];
       }
@@ -1316,6 +1401,7 @@ class PDFViewer {
       source: this,
       scale: newScale,
       presetValue: preset ? newValue : undefined,
+      drawingDelay: postponeDrawing ? drawingDelay : 0,
     });
 
     if (this.defaultRenderingQueue) {
@@ -1615,6 +1701,8 @@ class PDFViewer {
       scale: normalizedScaleValue,
       top: intTop,
       left: intLeft,
+      rawTop: topLeft[1],
+      rawLeft: topLeft[0],
       rotation: this._pagesRotation,
       pdfOpenParams,
     };
@@ -2171,10 +2259,11 @@ class PDFViewer {
    * Increase the current zoom level one, or more, times.
    * @param {ChangeScaleOptions} [options]
    */
-  increaseScale({ drawingDelay, scaleFactor, steps } = {}) {
+  increaseScale({ drawingDelay, scaleFactor, steps, zoomOrigin = null } = {}) {
     if (!this.pdfDocument) {
       return;
     }
+    const maxScale = Math.max(MAX_SCALE, this._currentScale);
     let newScale = this._currentScale;
     if (scaleFactor > 1) {
       newScale = Math.round(newScale * scaleFactor * 100) / 100;
@@ -2183,11 +2272,12 @@ class PDFViewer {
       do {
         newScale =
           Math.ceil((newScale * DEFAULT_SCALE_DELTA).toFixed(2) * 10) / 10;
-      } while (--steps > 0 && newScale < MAX_SCALE);
+      } while (--steps > 0 && newScale < maxScale);
     }
-    this.#setScale(Math.min(MAX_SCALE, newScale), {
+    this.#setScale(Math.min(maxScale, newScale), {
       noScroll: false,
       drawingDelay,
+      zoomOrigin,
     });
   }
 
@@ -2195,10 +2285,11 @@ class PDFViewer {
    * Decrease the current zoom level one, or more, times.
    * @param {ChangeScaleOptions} [options]
    */
-  decreaseScale({ drawingDelay, scaleFactor, steps } = {}) {
+  decreaseScale({ drawingDelay, scaleFactor, steps, zoomOrigin = null } = {}) {
     if (!this.pdfDocument) {
       return;
     }
+    const minScale = Math.min(MIN_SCALE, this._currentScale);
     let newScale = this._currentScale;
     if (scaleFactor > 0 && scaleFactor < 1) {
       newScale = Math.round(newScale * scaleFactor * 100) / 100;
@@ -2207,11 +2298,12 @@ class PDFViewer {
       do {
         newScale =
           Math.floor((newScale / DEFAULT_SCALE_DELTA).toFixed(2) * 10) / 10;
-      } while (--steps > 0 && newScale > MIN_SCALE);
+      } while (--steps > 0 && newScale > minScale);
     }
-    this.#setScale(Math.max(MIN_SCALE, newScale), {
+    this.#setScale(Math.max(minScale, newScale), {
       noScroll: false,
       drawingDelay,
+      zoomOrigin,
     });
   }
 
